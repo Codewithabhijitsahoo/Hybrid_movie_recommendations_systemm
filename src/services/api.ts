@@ -10,6 +10,8 @@ export interface Movie {
   year: number;
   backdrop: string;
   cast?: string[];
+  match_type?: string;
+  collab_score?: number;
 }
 
 export interface User {

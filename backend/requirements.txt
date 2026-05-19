@@ -1,6 +1,28 @@
-flask==3.0.3
-flask-cors==4.0.1
-flask-sqlalchemy==3.1.1
+# Web Application Framework & Cors
+flask==3.1.1
+flask-cors==6.0.2
+
+# Data Processing
 pandas==2.2.2
+numpy==2.4.4
+
+# API Client / Requests
 requests==2.32.3
+
+# Machine Learning & Similarity Search
 scikit-learn==1.4.2
+torch  # CPU/GPU compatible neural-net framework
+
+# Vector Database (Pinecone) & AI Embeddings
+pinecone-client==5.0.1
+langchain-huggingface==0.0.3
+sentence-transformers==2.6.1
+
+# Database & Authentication (Supabase)
+supabase==2.4.5
+
+# High-Performance Fuzzy Title Matching
+rapidfuzz==3.14.5
+
+# Environment Configuration
+python-dotenv==1.2.2

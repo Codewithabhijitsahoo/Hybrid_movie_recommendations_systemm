@@ -1,35 +1,63 @@
 import os
-import pickle
-import pandas as pd
+from dotenv import load_dotenv
+
+# Load local environment configuration
+load_dotenv()
+
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+import torch
 import requests
+import pandas as pd
+from datetime import datetime, timezone
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 from sklearn.metrics.pairwise import cosine_similarity
-from models import db, User, Rating
+from rapidfuzz import process, fuzz
+from supabase import create_client, Client
+from pinecone import Pinecone
+from embeddings import get_embedding_model
 
 app = Flask(__name__)
 CORS(app)
 
-# Database Configuration
-basedir = os.path.abspath(os.path.dirname(__file__))
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + os.path.join(basedir, 'flickfinder.db')
-app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+# Supabase Configuration
+SUPABASE_URL = os.getenv("SUPABASE_URL", "https://jckukarepzqjiksscozi.supabase.co")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+if not SUPABASE_KEY:
+    raise ValueError("SUPABASE_KEY environment variable is missing! Please set it in .env")
 
-db.init_app(app)
+supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-# Ensure tables are created
-with app.app_context():
-    db.create_all()
+# Pinecone Configuration
+PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
+if not PINECONE_API_KEY:
+    raise ValueError("PINECONE_API_KEY environment variable is missing! Please set it in .env")
 
-# Logic from the User
-TMDB_API_KEY = "9578fe9fcfa44dcafb9cd5ba675ec208"
+pc = Pinecone(api_key=PINECONE_API_KEY)
+pinecone_index = pc.Index("movies-index")
 
-# Load the models
-movies_dict = pickle.load(open("movie_dict.pkl", "rb"))
-movies = pd.DataFrame(movies_dict)
+model = get_embedding_model()
 
-similarity = pickle.load(open("similarity.pkl", "rb"))
+TMDB_API_KEY = os.getenv("TMDB_API_KEY")
+if not TMDB_API_KEY:
+    raise ValueError("TMDB_API_KEY environment variable is missing! Please set it in .env")
 
+# Pre-load movie titles for fast fuzzy matching
+movie_titles_cache = {}
+
+def ensure_title_cache():
+    global movie_titles_cache
+    if not movie_titles_cache:
+        try:
+            res = supabase.table("movies").select("movie_id, title").execute()
+            for item in res.data:
+                movie_titles_cache[item["movie_id"]] = item["title"]
+            print(f"Loaded {len(movie_titles_cache)} movies into title cache.")
+        except Exception as e:
+            print(f"Error loading movie titles cache: {e}")
+
+# Initial load attempt
+ensure_title_cache()
 
 def fetch_movie_details(movie_id):
     url = f"https://api.themoviedb.org/3/movie/{movie_id}?api_key={TMDB_API_KEY}&append_to_response=credits"
@@ -43,13 +71,8 @@ def fetch_movie_details(movie_id):
         genres = [g["name"] for g in data.get("genres", [])]
         cast = [c["name"] for c in data.get("credits", {}).get("cast", [])[:5]]
     except:
-        poster = ""
-        backdrop = ""
-        overview = ""
-        rating = 0
-        year = 0
-        genres = []
-        cast = []
+        poster, backdrop, overview, rating, year, genres, cast = "", "", "", 0, 0, [], []
+        
     return {
         "poster": poster,
         "backdrop": backdrop,
@@ -60,128 +83,160 @@ def fetch_movie_details(movie_id):
         "cast": cast
     }
 
+# --- Recommendation Logic ---
 
-# CONTENT BASED
-def content_based_recommend(movie_title, n=5):
+def vector_recommend(movie_id, n=6):
     try:
-        idx = movies[movies["title"] == movie_title].index[0]
-    except IndexError:
+        # Query Pinecone by ID to find similar movies
+        response = pinecone_index.query(
+            id=str(movie_id),
+            top_k=n + 1,
+            include_metadata=True
+        )
+        
+        recs = []
+        for match in response.matches:
+            # Skip the input movie itself
+            if match.id == str(movie_id):
+                continue
+                
+            mid = int(match.id)
+            title = match.metadata.get("title", "Unknown")
+            details = fetch_movie_details(mid)
+            recs.append({
+                "id": mid,
+                "title": title,
+                **details
+            })
+        return recs[:n]
+    except Exception as e:
+        print(f"Pinecone recommendation error: {e}")
         return []
 
-    sims = sorted(
-        list(enumerate(similarity[idx])),
-        key=lambda x: x[1],
-        reverse=True
-    )[1:n+1]
+def collaborative_recommend(user_id, n=8):
+    try:
+        response = supabase.table("ratings").select("*").execute()
+        all_ratings = response.data
+        if not all_ratings:
+            return []
 
-    recs = []
-    for i in sims:
-        row = movies.iloc[i[0]]
-        mid = row.movie_id
-        details = fetch_movie_details(mid)
-        recs.append({
-            "id": int(mid),
-            "title": row.title,
-            **details
-        })
+        ratings_dict = {}
+        for r in all_ratings:
+            u_id = str(r["user_id"])
+            m_id = int(r["movie_id"])
+            ratings_dict.setdefault(u_id, {})[m_id] = r["rating"]
 
-    return recs
+        if str(user_id) not in ratings_dict or len(ratings_dict[str(user_id)]) < 2:
+            return []
 
+        rating_df = pd.DataFrame(ratings_dict).T.fillna(0)
+        sim = cosine_similarity(rating_df)
+        sim_df = pd.DataFrame(sim, index=rating_df.index, columns=rating_df.index)
+        
+        sim_users = sim_df[str(user_id)].drop(str(user_id))
+        if sim_users.sum() == 0:
+            return []
 
-# COLLABORATIVE
-def collaborative_recommend(user_id, n=5):
-    all_ratings = Rating.query.all()
-    ratings = {}
+        weighted_scores = pd.Series(0.0, index=rating_df.columns)
+        for u, score in sim_users.items():
+            weighted_scores += rating_df.loc[u] * score
 
-    for r in all_ratings:
-        ratings.setdefault(str(r.user_id), {})
-        ratings[str(r.user_id)][r.movie_id] = r.rating
+        weighted_scores = weighted_scores / sim_users.sum()
+        weighted_scores = weighted_scores[rating_df.loc[str(user_id)] == 0]
+        top_movie_ids = weighted_scores.sort_values(ascending=False).head(n).index
 
-    if str(user_id) not in ratings or len(ratings[str(user_id)]) < 2:
+        recs = []
+        for mid in top_movie_ids:
+            # Fetch title from Supabase
+            m_res = supabase.table("movies").select("title").eq("movie_id", int(mid)).execute()
+            title = m_res.data[0]["title"] if m_res.data else "Unknown"
+            details = fetch_movie_details(mid)
+            recs.append({
+                "id": int(mid),
+                "title": title,
+                **details
+            })
+        return recs
+    except Exception as e:
+        print(f"Collaborative recommendation error: {e}")
         return []
 
-    rating_df = pd.DataFrame(ratings).T.fillna(0)
-    sim = cosine_similarity(rating_df)
-    sim_df = pd.DataFrame(sim, index=rating_df.index, columns=rating_df.index)
-    sim_users = sim_df[str(user_id)].drop(str(user_id))
-    
-    # only continue if we have sum
-    if sim_users.sum() == 0:
-        return []
+def get_collaborative_scores(user_id):
+    try:
+        response = supabase.table("ratings").select("*").execute()
+        all_ratings = response.data
+        if not all_ratings:
+            return pd.Series(dtype=float)
 
-    weighted_scores = pd.Series(0.0, index=rating_df.columns)
+        ratings_dict = {}
+        for r in all_ratings:
+            u_id = str(r["user_id"])
+            m_id = int(r["movie_id"])
+            ratings_dict.setdefault(u_id, {})[m_id] = r["rating"]
 
-    for u, score in sim_users.items():
-        weighted_scores += rating_df.loc[u] * score
+        if str(user_id) not in ratings_dict:
+            return pd.Series(dtype=float)
 
-    weighted_scores = weighted_scores / sim_users.sum()
-    weighted_scores = weighted_scores[rating_df.loc[str(user_id)] == 0]
-    top_movies = weighted_scores.sort_values(ascending=False).head(n).index
+        rating_df = pd.DataFrame(ratings_dict).T.fillna(0)
+        sim = cosine_similarity(rating_df)
+        sim_df = pd.DataFrame(sim, index=rating_df.index, columns=rating_df.index)
+        
+        sim_users = sim_df[str(user_id)].drop(str(user_id))
+        if sim_users.sum() == 0:
+            return pd.Series(dtype=float)
 
-    recs = []
-    for mid in top_movies:
-        movie_data = movies[movies["movie_id"] == mid]
-        if movie_data.empty:
-            continue
-        row = movie_data.iloc[0]
-        details = fetch_movie_details(mid)
-        recs.append({
-            "id": int(mid),
-            "title": row.title,
-            **details
-        })
+        weighted_scores = pd.Series(0.0, index=rating_df.columns)
+        for u, score in sim_users.items():
+            weighted_scores += rating_df.loc[u] * score
 
-    return recs
+        return weighted_scores / sim_users.sum()
+    except Exception as e:
+        print(f"Collab score error: {e}")
+        return pd.Series(dtype=float)
 
-
-# --- Flask Endpoints ---
+# --- API Endpoints ---
 
 @app.route('/movies', methods=['GET'])
 def get_movies():
-    # Return top 12 movies to mimic the frontend mock data
-    top_movies = movies.head(12)
-    response = []
-    for _, row in top_movies.iterrows():
-        mid = row.movie_id
-        details = fetch_movie_details(mid)
-        response.append({
-            "id": int(mid),
-            "title": row.title,
-            **details
-        })
-    return jsonify(response)
-
+    try:
+        res = supabase.table("movies").select("movie_id, title").limit(12).execute()
+        response = []
+        for item in res.data:
+            mid = item["movie_id"]
+            details = fetch_movie_details(mid)
+            response.append({
+                "id": mid,
+                "title": item["title"],
+                **details
+            })
+        return jsonify(response)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 @app.route('/movies/<int:movie_id>', methods=['GET'])
 def get_movie_by_id(movie_id):
-    movie_data = movies[movies["movie_id"] == movie_id]
-    if movie_data.empty:
-        return jsonify({"error": "Not found"}), 404
+    try:
+        res = supabase.table("movies").select("title").eq("movie_id", movie_id).execute()
+        if not res.data:
+            return jsonify({"error": "Movie not found"}), 404
         
-    row = movie_data.iloc[0]
-    details = fetch_movie_details(movie_id)
-    return jsonify({
-        "id": int(movie_id),
-        "title": row.title,
-        **details
-    })
-
+        details = fetch_movie_details(movie_id)
+        return jsonify({
+            "id": movie_id,
+            "title": res.data[0]["title"],
+            **details
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 @app.route('/recommend', methods=['GET'])
 def recommend():
     movie_id = request.args.get('movie_id', type=int)
     if not movie_id:
         return jsonify({"error": "movie_id is required"}), 400
-        
-    movie_data = movies[movies["movie_id"] == movie_id]
-    if movie_data.empty:
-        return jsonify([])
-        
-    movie_title = movie_data.iloc[0].title
-    # The frontend mock returned 6 items, so pass n=6
-    recs = content_based_recommend(movie_title, n=6)
+    
+    recs = vector_recommend(movie_id, n=6)
     return jsonify(recs)
-
 
 @app.route('/user_recommend', methods=['GET'])
 def user_recommend_endpoint():
@@ -189,41 +244,194 @@ def user_recommend_endpoint():
     if not user_id:
         return jsonify({"error": "user_id is required"}), 400
         
-    recs = collaborative_recommend(user_id, n=8)
-    
-    # fallback to generic if no collaborative data
-    if not recs:
-        # Fallback to general popular or top movies
-        top_movies = movies.head(8)
-        for _, row in top_movies.iterrows():
-            mid = row.movie_id
-            details = fetch_movie_details(mid)
-            recs.append({
-                "id": int(mid),
-                "title": row.title,
-                **details
-            })
-    return jsonify(recs)
+    try:
+        # Check how many likes/ratings the user has
+        likes_res = supabase.table("user_likes").select("movie_id").eq("user_id", user_id).execute()
+        ratings_res = supabase.table("ratings").select("movie_id").eq("user_id", user_id).execute()
+        
+        interacted_movies = set([item["movie_id"] for item in likes_res.data] + [item["movie_id"] for item in ratings_res.data])
+        num_interactions = len(interacted_movies)
+        
+        recs = []
+        
+        # 1. Collaborative Filtering (User has enough history)
+        if num_interactions >= 3:
+            recs = collaborative_recommend(user_id, n=8)
+            
+        # 2. Content-Based using a recent interaction (User has 1-2 interactions, or Collab failed)
+        if not recs and num_interactions > 0:
+            movie_id = list(interacted_movies)[-1]
+            recs = vector_recommend(movie_id, n=8)
+            
+        # 3. Content-Based using User Preferences (Cold Start / 0 interactions)
+        if not recs:
+            prefs_res = supabase.table("user_preferences").select("favorite_genres").eq("user_id", user_id).execute()
+            if prefs_res.data and prefs_res.data[0].get("favorite_genres"):
+                genres = prefs_res.data[0]["favorite_genres"]
+                query = " ".join(genres)
+                query_vector = model.embed_query(query)
+                response = pinecone_index.query(
+                    vector=query_vector,
+                    top_k=8,
+                    include_metadata=True
+                )
+                for match in response.matches:
+                    m_id = int(match.id)
+                    m_details = fetch_movie_details(m_id)
+                    recs.append({
+                        "id": m_id,
+                        "title": match.metadata.get("title", "Unknown"),
+                        "match_type": "semantic_preferences",
+                        **m_details
+                    })
+                    
+        # 4. Fallback to Popular Movies if STILL no recs
+        if not recs:
+            res = supabase.table("movies").select("movie_id, title").limit(8).execute()
+            for item in res.data:
+                mid = item["movie_id"]
+                details = fetch_movie_details(mid)
+                recs.append({
+                    "id": mid,
+                    "title": item["title"],
+                    "match_type": "popular_fallback",
+                    **details
+                })
+                
+        return jsonify(recs)
+        
+    except Exception as e:
+        print(f"User recommend error: {e}")
+        return jsonify({"error": str(e)}), 500
 
+@app.route('/autocomplete', methods=['GET'])
+def autocomplete():
+    query = request.args.get('q', '')
+    if len(query) < 2:
+        return jsonify([])
+        
+    ensure_title_cache()
+    try:
+        results = []
+        query_lower = query.lower()
+        
+        # 1. First priority: Movies that START with the query
+        for mid, title in movie_titles_cache.items():
+            if title.lower().startswith(query_lower):
+                results.append({"id": mid, "title": title})
+                if len(results) >= 5:
+                    return jsonify(results)
+                    
+        # 2. Second priority: Movies that CONTAIN the query
+        for mid, title in movie_titles_cache.items():
+            if query_lower in title.lower() and not title.lower().startswith(query_lower):
+                results.append({"id": mid, "title": title})
+                if len(results) >= 5:
+                    break
+                    
+        return jsonify(results)
+    except Exception as e:
+        print(f"Autocomplete error: {e}")
+        return jsonify({"error": str(e)}), 500
 
 @app.route('/search', methods=['GET'])
 def search_movies():
-    query = request.args.get('q', '').lower()
+    query = request.args.get('q', '')
+    user_id = request.args.get('user_id')
     if not query:
         return jsonify([])
+    
+    ensure_title_cache()
+    try:
+        # 1. Try Title Search via RapidFuzz (Hashmap/Dictionary lookup)
+        best_match = None
+        if movie_titles_cache:
+            match_result = process.extractOne(query, movie_titles_cache, scorer=fuzz.WRatio)
+            if match_result and match_result[1] >= 85:  # 85% confidence threshold
+                best_match = {"movie_id": match_result[2], "title": match_result[0]}
         
-    filtered = movies[movies["title"].str.lower().str.contains(query, na=False)].head(10)
-    recs = []
-    for _, row in filtered.iterrows():
-        mid = row.movie_id
-        details = fetch_movie_details(mid)
-        recs.append({
-            "id": int(mid),
-            "title": row.title,
-            **details
-        })
-    return jsonify(recs)
+        if best_match:
+            # CASE A: A movie with this title exists!
+            mid = best_match["movie_id"]
+            print(f"Title match found: {best_match['title']}. Fetching similar movies...")
+            
+            # Query Pinecone by ID to find similar movies
+            sim_res = pinecone_index.query(
+                id=str(mid),
+                top_k=10,
+                include_metadata=True
+            )
+            
+            recs = []
+            details = fetch_movie_details(mid)
+            recs.append({
+                "id": mid,
+                "title": best_match["title"],
+                "match_type": "exact_title",
+                **details
+            })
+            
+            for match in sim_res.matches:
+                if match.id == str(mid):
+                    continue
+                m_id = int(match.id)
+                m_details = fetch_movie_details(m_id)
+                recs.append({
+                    "id": m_id,
+                    "title": match.metadata.get("title", "Unknown"),
+                    "match_type": "similarity",
+                    **m_details
+                })
+        else:
+            # CASE B: No title match found. Use Embeddings (Semantic Search)
+            print(f"No title match for '{query}'. Performing semantic search...")
+            query_vector = model.embed_query(query)
+            response = pinecone_index.query(
+                vector=query_vector,
+                top_k=10,
+                include_metadata=True
+            )
+            
+            recs = []
+            for match in response.matches:
+                m_id = int(match.id)
+                m_details = fetch_movie_details(m_id)
+                recs.append({
+                    "id": m_id,
+                    "title": match.metadata.get("title", "Unknown"),
+                    "match_type": "semantic_concept",
+                    "score": match.score,
+                    **m_details
+                })
+                
+        # 2. Re-rank based on user type (New vs Existing)
+        if user_id and recs:
+            likes_res = supabase.table("user_likes").select("movie_id").eq("user_id", user_id).execute()
+            ratings_res = supabase.table("ratings").select("movie_id").eq("user_id", user_id).execute()
+            num_interactions = len(set([item["movie_id"] for item in likes_res.data] + [item["movie_id"] for item in ratings_res.data]))
+            
+            if num_interactions >= 3:
+                # Existing User: Collaborative Filtering re-ranking
+                collab_scores = get_collaborative_scores(user_id)
+                for rec in recs:
+                    mid = rec["id"]
+                    rec["collab_score"] = float(collab_scores.loc[mid]) if mid in collab_scores.index else 0.0
+                # Sort by collab score (leaving the exact title match at top usually)
+                exact_matches = [r for r in recs if r.get("match_type") == "exact_title"]
+                others = [r for r in recs if r.get("match_type") != "exact_title"]
+                others = sorted(others, key=lambda x: x.get("collab_score", 0), reverse=True)
+                recs = exact_matches + others
+            else:
+                # New User: Content-Based Filtering
+                # Since Pinecone results are already sorted by vector similarity (content-based),
+                # we don't need to drastically re-sort them. They are already optimized for Content.
+                pass
 
+        return jsonify(recs)
+
+    except Exception as e:
+        print(f"Search error: {e}")
+        return jsonify({"error": str(e)}), 500
 
 @app.route('/login', methods=['POST'])
 def login():
@@ -231,15 +439,22 @@ def login():
     email = data.get('email')
     password = data.get('password')
     
-    user = User.query.filter_by(email=email, password=password).first()
-    if user:
+    try:
+        res = supabase.auth.sign_in_with_password({"email": email, "password": password})
+        user = res.user
+        
+        # Update last_login in profiles table
+        supabase.table("profiles").update({
+            "last_login": datetime.now(timezone.utc).isoformat()
+        }).eq("id", str(user.id)).execute()
+        
         return jsonify({
             "id": str(user.id),
-            "name": user.name,
+            "name": user.user_metadata.get("name", ""),
             "email": user.email
         })
-    return jsonify({"error": "Invalid credentials"}), 401
-
+    except Exception as e:
+        return jsonify({"error": str(e)}), 401
 
 @app.route('/signup', methods=['POST'])
 def signup():
@@ -248,18 +463,32 @@ def signup():
     email = data.get('email')
     password = data.get('password')
     
-    if User.query.filter_by(email=email).first():
-        return jsonify({"error": "Email already exists"}), 400
+    try:
+        res = supabase.auth.sign_up({
+            "email": email,
+            "password": password,
+            "options": {"data": {"name": name}}
+        })
+        user = res.user
         
-    new_user = User(name=name, email=email, password=password)
-    db.session.add(new_user)
-    db.session.commit()
-    
-    return jsonify({
-        "id": str(new_user.id),
-        "name": new_user.name,
-        "email": new_user.email
-    })
+        # Store user details in profiles table
+        try:
+            supabase.table("profiles").insert({
+                "id": str(user.id),
+                "email": user.email,
+                "name": name,
+                "last_login": datetime.now(timezone.utc).isoformat()
+            }).execute()
+        except Exception as e:
+            print(f"Failed to insert into profiles: {e}")
+            
+        return jsonify({
+            "id": str(user.id),
+            "name": user.user_metadata.get("name", ""),
+            "email": user.email
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
 
 @app.route('/rate', methods=['POST'])
 def rate_movie():
@@ -271,17 +500,15 @@ def rate_movie():
     if not all([user_id, movie_id, rating_val is not None]):
         return jsonify({"error": "Missing required fields"}), 400
         
-    # Check if rating already exists
-    rating = Rating.query.filter_by(user_id=int(user_id), movie_id=int(movie_id)).first()
-    
-    if rating:
-        rating.rating = float(rating_val)
-    else:
-        rating = Rating(user_id=int(user_id), movie_id=int(movie_id), rating=float(rating_val))
-        db.session.add(rating)
-        
-    db.session.commit()
-    return jsonify({"message": "Rating saved successfully"})
+    try:
+        res = supabase.table("ratings").select("*").eq("user_id", user_id).eq("movie_id", movie_id).execute()
+        if res.data:
+            supabase.table("ratings").update({"rating": float(rating_val)}).eq("user_id", user_id).eq("movie_id", movie_id).execute()
+        else:
+            supabase.table("ratings").insert({"user_id": user_id, "movie_id": int(movie_id), "rating": float(rating_val)}).execute()
+        return jsonify({"message": "Rating saved successfully"})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 if __name__ == '__main__':
     app.run(debug=True, port=5000)

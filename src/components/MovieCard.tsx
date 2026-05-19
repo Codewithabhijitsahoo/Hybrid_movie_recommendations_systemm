@@ -26,6 +26,7 @@ const MovieCard = ({ movie }: { movie: Movie }) => {
           onLoad={() => setImgLoaded(true)}
           className={`aspect-[2/3] w-full object-cover transition-opacity duration-300 ${imgLoaded ? "opacity-100" : "opacity-0 absolute"}`}
         />
+        
         {/* Overlay */}
         <div className="absolute inset-0 bg-gradient-to-t from-background/95 via-background/30 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300 flex flex-col justify-end p-3">
           <h3 className="font-semibold text-sm text-foreground leading-tight truncate">{movie.title}</h3>
